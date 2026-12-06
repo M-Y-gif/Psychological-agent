@@ -6,6 +6,7 @@ import com.psyagent.dto.Caller;
 import com.psyagent.dto.SourceItem;
 import com.psyagent.service.RagService;
 import com.psyagent.service.MemoryService;
+import com.psyagent.service.RiskEvaluator;
 import com.psyagent.service.ToolCallContext;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
@@ -29,13 +30,18 @@ public class ChatController {
 
     private final RagService ragService;
     private final MemoryService memoryService;
+    private final RiskEvaluator riskEvaluator;
 
-    public ChatController(RagService ragService, MemoryService memoryService) {
+    public ChatController(RagService ragService, MemoryService memoryService, RiskEvaluator riskEvaluator) {
         this.ragService = ragService;
         this.memoryService = memoryService;
+        this.riskEvaluator = riskEvaluator;
     }
 
-    /** 用户提问 -> Agent 自主决策（检索/风险评估/预警）-> 大模型生成回答；支持多轮历史与多模态情绪特征 */
+    /**
+     * 用户提问 -> 强制风险预检（规则+LLM+BERT三重） -> Agent 自主决策 -> 大模型生成回答。
+     * 无论大模型是否主动调用 evaluate_risk_level，每条消息都会先过一次风险检测。
+     */
     @PostMapping("/chat")
     public ChatResponse chat(@RequestBody ChatRequest request,
                              @RequestHeader(value = "X-User-Id", required = false) String userId,
@@ -43,17 +49,34 @@ public class ChatController {
                              @RequestHeader(value = "X-User-Role", required = false) String userRole) {
         Caller caller = Caller.from(userId, userName, userRole);
         memoryService.recordTurn(caller, "user", request.question(), null);
+
+        // 🛡️ 强制风险预检：每条消息都过三重检测，不依赖大模型是否调用工具
+        String emotionCtx = request.emotionContext() instanceof String s ? s : null;
+        RiskEvaluator.RiskResult preCheck = riskEvaluator.evaluate(request.question(), emotionCtx);
+
         ChatResponse response = ragService.answer(request.question(), request.emotionContext(),
                 request.history(), caller);
-        memoryService.recordTurn(caller, "assistant", response.answer(), response.riskLevel());
-        memoryService.recordMood(caller, request.question(), response.riskLevel());
+
+        // 取预检和Agent工具调用的较大值（双重保障）
+        int finalRisk = Math.max(preCheck.level(), response.riskLevel() == null ? 0 : response.riskLevel());
+        String finalReason = response.riskLevel() != null && response.riskLevel() >= preCheck.level()
+                ? response.riskReason()
+                : preCheck.reason();
+
+        // 如果预检发现了更高风险，用预检结果覆盖
+        if (preCheck.level() > (response.riskLevel() == null ? 0 : response.riskLevel())) {
+            response = new ChatResponse(response.answer(), response.sources(), finalRisk, finalReason);
+        }
+
+        memoryService.recordTurn(caller, "assistant", response.answer(), finalRisk);
+        memoryService.recordMood(caller, request.question(), finalRisk);
         memoryService.maybeExtractFacts(caller);
         return response;
     }
 
     /**
      * 流式对话（SSE）：边生成边推送。
-     * 事件序列：token（增量文本，可多次）-> meta（本次检索来源与风险等级）-> done。
+     * 同样在流开始前强制做一次风险预检。
      */
     @PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<Object>> chatStream(@RequestBody ChatRequest request,
@@ -64,6 +87,15 @@ public class ChatController {
         ToolCallContext ctx = new ToolCallContext();
         StringBuilder full = new StringBuilder();
         memoryService.recordTurn(caller, "user", request.question(), null);
+
+        // 🛡️ 强制风险预检
+        String emotionCtx = request.emotionContext() instanceof String s ? s : null;
+        RiskEvaluator.RiskResult preCheck = riskEvaluator.evaluate(request.question(), emotionCtx);
+        // 将预检结果写入context，作为兜底（Agent工具调用可能覆盖为更高值）
+        if (preCheck.level() > ctx.getRiskLevel()) {
+            ctx.setRisk(preCheck.level(), preCheck.reason());
+        }
+
         return ragService
                 .streamAnswer(request.question(), request.emotionContext(), request.history(), ctx, caller)
                 .map(token -> {
@@ -71,15 +103,20 @@ public class ChatController {
                     return ServerSentEvent.<Object>builder(Map.of("t", token)).event("token").build();
                 })
                 .doOnComplete(() -> {
-                    memoryService.recordTurn(caller, "assistant", full.toString(), ctx.getRiskLevel());
-                    memoryService.recordMood(caller, request.question(), ctx.getRiskLevel());
+                    // 取预检和Agent工具调用的较大值
+                    int finalRisk = Math.max(preCheck.level(), ctx.getRiskLevel());
+                    memoryService.recordTurn(caller, "assistant", full.toString(), finalRisk);
+                    memoryService.recordMood(caller, request.question(), finalRisk);
                     memoryService.maybeExtractFacts(caller);
                 })
                 .concatWith(Flux.defer(() -> {
+                    int finalRisk = Math.max(preCheck.level(), ctx.getRiskLevel());
+                    String finalReason = ctx.getRiskLevel() >= preCheck.level()
+                            ? ctx.getRiskReason() : preCheck.reason();
                     Map<String, Object> meta = new LinkedHashMap<>();
                     meta.put("sources", ctx.getSources());
-                    meta.put("riskLevel", ctx.getRiskLevel());
-                    meta.put("riskReason", ctx.getRiskReason());
+                    meta.put("riskLevel", finalRisk);
+                    meta.put("riskReason", finalReason);
                     return Flux.just(
                             ServerSentEvent.<Object>builder(meta).event("meta").build(),
                             ServerSentEvent.<Object>builder(Map.of("ok", true)).event("done").build());
