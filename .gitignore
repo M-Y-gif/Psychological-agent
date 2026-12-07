@@ -1,6 +1,7 @@
 # OS
 .DS_Store
 Thumbs.db
+*.log
 
 # Python
 __pycache__/
@@ -17,7 +18,50 @@ checkpoint.pt
 # IDE
 .vscode/
 .idea/
+*.iml
+
+# Java
+target/
+*.class
+
+# 本地模型缓存
+.embedding-cache/
+
+# 运行时数据（含用户消息，勿提交）
+/data/
+
+# 密钥与本地配置
+.env
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# Chroma 本地数据
+chroma-data/
+
+# Office 临时锁文件
+~$*
+.~*
+
+# 深度学习训练产物（太大，不上传GitHub）
+data/bert_risk/best_model/
+data/bert_risk/best_model_v2/
+data/bert_risk/best_model_v3/
+data/bert_risk/*.jsonl
+data/fer_cnn/train/
+data/fer_cnn/val/
+data/fer_cnn/test/
+data/fer_cnn/best_model/
+data/fer_cnn/best_model_v2/
+data/fer_cnn/fer2013.csv
+data/soulchat/
+evaluation/figures/*.png
+
+# SoulChatCorpus 数据集（约 2GB）
+data/soulchat/
 
 # Temp
 *.tar.gz
 转发文件/
+/tmp/
